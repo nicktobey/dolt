@@ -22,6 +22,7 @@ import (
 	"strconv"
 
 	"github.com/dolthub/go-mysql-server/sql/types"
+	"github.com/dolthub/jsonpath"
 
 	"github.com/mohae/uvarint"
 )
@@ -65,7 +66,7 @@ func (root jsonLocationKey) appendObjectKey(key []byte) jsonLocationKey {
 }
 
 func (root jsonLocationKey) appendObjectKeyString(key string) jsonLocationKey {
-	return root.appendObjectKey([]byte(key))
+	return root.appendObjectKey(canonicalizeObjectKeyForLocation([]byte(key)))
 }
 
 // appendIndex creates a new key by adding a array index key to a root.
@@ -285,6 +286,64 @@ const (
 	lexStateEscapedQuotedKey lexState = 5
 )
 
+const jsonHexDigits = "0123456789abcdef"
+
+// canonicalizeObjectKeyForLocation encodes an unescaped UTF-8 object key into the
+// canonical v0 jsonLocation representation matching encoding/json (with SetEscapeHTML(false))
+// followed by unescapeKey (which stores literal '"' rather than '\"', and relies on escapeKey
+// when writing keys back into JSON).
+func canonicalizeObjectKeyForLocation(unescaped []byte) []byte {
+	needsEscape := false
+	for i := 0; i < len(unescaped); i++ {
+		c := unescaped[i]
+		if c < 0x20 || c == '\\' || (c == 0xE2 && i+2 < len(unescaped) && unescaped[i+1] == 0x80 && (unescaped[i+2] == 0xA8 || unescaped[i+2] == 0xA9)) {
+			needsEscape = true
+			break
+		}
+	}
+	if !needsEscape {
+		return unescaped
+	}
+
+	out := make([]byte, 0, len(unescaped)+8)
+	for i := 0; i < len(unescaped); {
+		c := unescaped[i]
+		switch {
+		case c == '\\':
+			out = append(out, '\\', '\\')
+			i++
+		case c == '\b':
+			out = append(out, '\\', 'b')
+			i++
+		case c == '\f':
+			out = append(out, '\\', 'f')
+			i++
+		case c == '\n':
+			out = append(out, '\\', 'n')
+			i++
+		case c == '\r':
+			out = append(out, '\\', 'r')
+			i++
+		case c == '\t':
+			out = append(out, '\\', 't')
+			i++
+		case c < 0x20:
+			out = append(out, '\\', 'u', '0', '0', jsonHexDigits[c>>4], jsonHexDigits[c&0xF])
+			i++
+		case c == 0xE2 && i+2 < len(unescaped) && unescaped[i+1] == 0x80 && unescaped[i+2] == 0xA8:
+			out = append(out, '\\', 'u', '2', '0', '2', '8')
+			i += 3
+		case c == 0xE2 && i+2 < len(unescaped) && unescaped[i+1] == 0x80 && unescaped[i+2] == 0xA9:
+			out = append(out, '\\', 'u', '2', '0', '2', '9')
+			i += 3
+		default:
+			out = append(out, c)
+			i++
+		}
+	}
+	return out
+}
+
 func escapeKey(key []byte) []byte {
 	return bytes.Replace(key, []byte(`"`), []byte(`\"`), -1)
 }
@@ -373,11 +432,14 @@ func jsonPathElementsFromMySQLJsonPath(pathBytes []byte) (jsonLocation, error) {
 				if tok+1 == i {
 					return jsonLocation{}, fmt.Errorf("Invalid JSON path expression. Expected field name after '.' at character %v of %s", i, string(pathBytes))
 				}
-				pathKey := unescapeKey(pathBytes[tok+1 : i])
-				if isUnsupportedJsonPathKey(pathKey) {
+				unescapedKey, err := jsonpath.UnescapeMemberNameBytes(pathBytes[tok+1 : i])
+				if err != nil {
+					return jsonLocation{}, fmt.Errorf("Invalid JSON path expression. %s at character %v of %s", err.Error(), i, string(pathBytes))
+				}
+				if isUnsupportedJsonPathKey(unescapedKey) {
 					return jsonLocation{}, unsupportedPathError
 				}
-				location.appendObjectKey(pathKey)
+				location.appendObjectKey(canonicalizeObjectKeyForLocation(unescapedKey))
 				state = lexStatePath
 				i += 1
 			} else if pathBytes[i] == '\\' {
