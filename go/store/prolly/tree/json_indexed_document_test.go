@@ -639,3 +639,469 @@ func TestIndexedJsonDocument_CreateLargeStringValues(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "\""+value+"\"", extractedValue)
 }
+
+func TestIndexedJsonDocument_EscapedPaths(t *testing.T) {
+	ctx := sql.NewEmptyContext()
+	ns := NewTestNodeStore()
+
+	mustConvertJSON := func(t *testing.T, v interface{}) sql.JSONWrapper {
+		doc, _, err := types.JSON.Convert(ctx, v)
+		require.NoError(t, err)
+		return doc.(sql.JSONWrapper)
+	}
+
+	assertDocEquals := func(t *testing.T, expectedJSON string, actual sql.JSONWrapper) {
+		expected := mustConvertJSON(t, expectedJSON)
+		// Ensure the document's raw JSON bytes are valid and unmarshal cleanly.
+		_, err := actual.ToInterface(ctx)
+		require.NoError(t, err)
+		cmp, err := types.JSON.Compare(ctx, expected, actual)
+		require.NoError(t, err)
+		require.Equalf(t, 0, cmp, "expected %v, got %v", expected, actual)
+	}
+
+	t.Run("insert unicode newline escape then lookup via alternate escapes", func(t *testing.T) {
+		doc := newIndexedJsonDocumentFromValue(t, ctx, ns, `{}`)
+		updated, changed, err := doc.Insert(ctx, `$."b\u000A"`, mustConvertJSON(t, 1))
+		require.NoError(t, err)
+		require.True(t, changed)
+		assertDocEquals(t, `{"b\n": 1}`, updated)
+
+		for _, path := range []string{`$."b\n"`, `$."b\u000A"`, `$."b\u000a"`} {
+			got, err := types.LookupJSONValue(ctx, updated, path)
+			require.NoError(t, err, "path %s", path)
+			require.NotNil(t, got, "path %s", path)
+			assertDocEquals(t, `1`, got)
+		}
+	})
+
+	t.Run("multiple escape representations match existing keys without duplicates", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			initialJSON  string
+			paths        []string
+			replacedJSON string
+		}{
+			{
+				name:         "newline escapes",
+				initialJSON:  `{"b\n": 1}`,
+				paths:        []string{`$."b\n"`, `$."b\u000A"`, `$."b\u000a"`},
+				replacedJSON: `{"b\n": 2}`,
+			},
+			{
+				name:         "tab escapes",
+				initialJSON:  `{"b\t": 1}`,
+				paths:        []string{`$."b\t"`, `$."b\u0009"`},
+				replacedJSON: `{"b\t": 2}`,
+			},
+			{
+				name:         "carriage return escapes",
+				initialJSON:  `{"b\r": 1}`,
+				paths:        []string{`$."b\r"`, `$."b\u000D"`, `$."b\u000d"`},
+				replacedJSON: `{"b\r": 2}`,
+			},
+			{
+				name:         "control hex case insensitivity",
+				initialJSON:  `{"a\u000bb": 1}`,
+				paths:        []string{`$."a\u000bb"`, `$."a\u000Bb"`},
+				replacedJSON: `{"a\u000bb": 2}`,
+			},
+			{
+				name:         "escaped forward slash",
+				initialJSON:  `{"a/b": 1}`,
+				paths:        []string{`$."a/b"`, `$."a\/b"`, `$."a\u002fb"`, `$."a\u002Fb"`},
+				replacedJSON: `{"a/b": 2}`,
+			},
+			{
+				name:         "printable unicode escape",
+				initialJSON:  `{"a": 1}`,
+				paths:        []string{`$.a`, `$."a"`, `$."\u0061"`},
+				replacedJSON: `{"a": 2}`,
+			},
+			{
+				name:         "quote escapes",
+				initialJSON:  `{"\"": 1}`,
+				paths:        []string{`$."\""`, `$."\u0022"`},
+				replacedJSON: `{"\"": 2}`,
+			},
+			{
+				name:         "backslash escapes",
+				initialJSON:  `{"\\": 1}`,
+				paths:        []string{`$."\\"`, `$."\u005C"`, `$."\u005c"`},
+				replacedJSON: `{"\\": 2}`,
+			},
+			{
+				name:         "surrogate pair",
+				initialJSON:  `{"😀": 1}`,
+				paths:        []string{`$."😀"`, `$."\uD83D\uDE00"`, `$."\ud83d\ude00"`},
+				replacedJSON: `{"😀": 2}`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				doc := newIndexedJsonDocumentFromValue(t, ctx, ns, tc.initialJSON)
+				for _, path := range tc.paths {
+					// Lookup must find the existing key.
+					got, err := doc.Lookup(ctx, path)
+					require.NoError(t, err, "lookup %s", path)
+					require.NotNil(t, got, "lookup %s returned nil", path)
+					assertDocEquals(t, `1`, got)
+
+					// Insert on existing key must be a no-op (must not create duplicate keys).
+					inserted, changed, err := doc.Insert(ctx, path, mustConvertJSON(t, 2))
+					require.NoError(t, err, "insert %s", path)
+					require.False(t, changed, "insert %s should be no-op", path)
+					assertDocEquals(t, tc.initialJSON, inserted)
+
+					// Replace must update the existing key.
+					replaced, changed, err := doc.Replace(ctx, path, mustConvertJSON(t, 2))
+					require.NoError(t, err, "replace %s", path)
+					require.True(t, changed, "replace %s should modify", path)
+					assertDocEquals(t, tc.replacedJSON, replaced)
+
+					// Set must update the existing key without duplicating.
+					setDoc, changed, err := doc.Set(ctx, path, mustConvertJSON(t, 2))
+					require.NoError(t, err, "set %s", path)
+					require.True(t, changed, "set %s should modify", path)
+					assertDocEquals(t, tc.replacedJSON, setDoc)
+					if indexed, ok := setDoc.(IndexedJsonDocument); ok {
+						rawBytes, err := indexed.GetBytes(ctx)
+						require.NoError(t, err)
+						require.Equal(t, 1, strings.Count(string(rawBytes), ":"), "duplicate key in bytes: %s", string(rawBytes))
+					}
+
+					// Remove must delete the key.
+					removed, changed, err := doc.Remove(ctx, path)
+					require.NoError(t, err, "remove %s", path)
+					require.True(t, changed, "remove %s should modify", path)
+					assertDocEquals(t, `{}`, removed)
+				}
+			})
+		}
+	})
+
+	t.Run("insert keys with quotes and backslashes produces valid JSON", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			path     string
+			expected string
+		}{
+			{"escaped quote", `$."a\"b"`, `{"a\"b": 1}`},
+			{"unicode quote", `$."a\u0022b"`, `{"a\"b": 1}`},
+			{"escaped backslash", `$."a\\b"`, `{"a\\b": 1}`},
+			{"unicode backslash", `$."a\u005Cb"`, `{"a\\b": 1}`},
+			{"escaped backslash and quote", `$."a\\\"b"`, `{"a\\\"b": 1}`},
+			{"trailing backslash", `$."a\\"`, `{"a\\": 1}`},
+			{"all short escapes", `$."a\b\f\n\r\t\/\\\""`, `{"a\b\f\n\r\t/\\\"": 1}`},
+			{"surrogate pair", `$."\uD83D\uDE00"`, `{"😀": 1}`},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				doc := newIndexedJsonDocumentFromValue(t, ctx, ns, `{}`)
+				updated, changed, err := doc.Insert(ctx, tc.path, mustConvertJSON(t, 1))
+				require.NoError(t, err)
+				require.True(t, changed)
+				assertDocEquals(t, tc.expected, updated)
+
+				got, err := types.LookupJSONValue(ctx, updated, tc.path)
+				require.NoError(t, err)
+				require.NotNil(t, got)
+				assertDocEquals(t, `1`, got)
+			})
+		}
+	})
+
+	t.Run("invalid escape sequences return error", func(t *testing.T) {
+		doc := newIndexedJsonDocumentFromValue(t, ctx, ns, `{"a": 1}`)
+		invalidPaths := []string{
+			`$."a\q"`,
+			`$."a\u12"`,
+			`$."a\uZZZZ"`,
+			`$."a\uD800"`,
+			"$." + "\"a\nb\"",
+		}
+		for _, path := range invalidPaths {
+			_, err := doc.Lookup(ctx, path)
+			require.Error(t, err, "lookup %q should fail", path)
+			_, _, err = doc.Insert(ctx, path, mustConvertJSON(t, 1))
+			require.Error(t, err, "insert %q should fail", path)
+		}
+	})
+
+	t.Run("in-memory diff keys match indexed diff keys for escaped object keys", func(t *testing.T) {
+		fromDoc := types.MustJSON(`{"a\\b": 1, "b\n": 1}`)
+		toDoc := types.MustJSON(`{"a\\b": 2, "b\n": 2}`)
+
+		inMemDiffer, err := NewJsonDiffer(ctx, fromDoc, toDoc)
+		require.NoError(t, err)
+		indexedFrom := newIndexedJsonDocumentFromValue(t, ctx, ns, fromDoc)
+		indexedTo := newIndexedJsonDocumentFromValue(t, ctx, ns, toDoc)
+		indexedDiffer, err := NewIndexedJsonDiffer(ctx, indexedFrom, indexedTo)
+		require.NoError(t, err)
+
+		for {
+			inMemDiff, inMemErr := inMemDiffer.Next(ctx)
+			indexedDiff, indexedErr := indexedDiffer.Next(ctx)
+			require.Equal(t, indexedErr, inMemErr)
+			if indexedErr != nil {
+				break
+			}
+			require.Equal(t, indexedDiff.Key, inMemDiff.Key)
+			// Applying in-memory diff key via SetWithKey must succeed and produce valid JSON.
+			merged, changed, err := indexedFrom.SetWithKey(ctx, inMemDiff.Key, inMemDiff.To)
+			require.NoError(t, err)
+			require.True(t, changed)
+			_, err = merged.ToInterface(ctx)
+			require.NoError(t, err)
+		}
+	})
+}
+
+func TestIndexedJsonDocument_EscapedKeySortOrder(t *testing.T) {
+	ctx := sql.NewEmptyContext()
+	ns := NewTestNodeStore()
+
+	mustConvertJSON := func(t *testing.T, v interface{}) sql.JSONWrapper {
+		doc, _, err := types.JSON.Convert(ctx, v)
+		require.NoError(t, err)
+		return doc.(sql.JSONWrapper)
+	}
+
+	t.Run("control char key before ASCII uppercase key", func(t *testing.T) {
+		// Unescaped order: "\n" (0x0A) < "A" (0x41).
+		// Escaped order: `\n` starts with `\` (0x5C) > "A" (0x41).
+		doc := newIndexedJsonDocumentFromValue(t, ctx, ns, `{"\n": 1, "A": 2}`)
+
+		gotA, err := doc.Lookup(ctx, `$.A`)
+		require.NoError(t, err)
+		require.NotNil(t, gotA, "Lookup($.A) should find key A after control-char key")
+		cmp, err := types.JSON.Compare(ctx, mustConvertJSON(t, 2), gotA)
+		require.NoError(t, err)
+		require.Equal(t, 0, cmp)
+
+		gotNL, err := doc.Lookup(ctx, `$."\n"`)
+		require.NoError(t, err)
+		require.NotNil(t, gotNL)
+		cmp, err = types.JSON.Compare(ctx, mustConvertJSON(t, 1), gotNL)
+		require.NoError(t, err)
+		require.Equal(t, 0, cmp)
+
+		// Inserting existing key A must be a no-op, not insert a duplicate.
+		_, changed, err := doc.Insert(ctx, `$.A`, mustConvertJSON(t, 3))
+		require.NoError(t, err)
+		require.False(t, changed, "Insert($.A) should be no-op")
+
+		// Setting key A must update A to 3.
+		updated, changed, err := doc.Set(ctx, `$.A`, mustConvertJSON(t, 3))
+		require.NoError(t, err)
+		require.True(t, changed)
+		cmp, err = types.JSON.Compare(ctx, mustConvertJSON(t, `{"\n": 1, "A": 3}`), updated)
+		require.NoError(t, err)
+		require.Equal(t, 0, cmp)
+
+		// Removing key A must leave only "\n".
+		removed, changed, err := doc.Remove(ctx, `$.A`)
+		require.NoError(t, err)
+		require.True(t, changed)
+		cmp, err = types.JSON.Compare(ctx, mustConvertJSON(t, `{"\n": 1}`), removed)
+		require.NoError(t, err)
+		require.Equal(t, 0, cmp)
+
+		// Compare two IndexedJsonDocuments with control-char keys must match in-memory CompareJSON.
+		doc2 := newIndexedJsonDocumentFromValue(t, ctx, ns, `{"\n": 1, "A": 3}`)
+		expectedCmp, err := types.CompareJSON(ctx, types.MustJSON(`{"\n": 1, "A": 2}`).Val, types.MustJSON(`{"\n": 1, "A": 3}`).Val)
+		require.NoError(t, err)
+		actualCmp, err := doc.Compare(ctx, doc2)
+		require.NoError(t, err)
+		require.Equal(t, expectedCmp, actualCmp)
+	})
+
+	t.Run("U+2028 and U+2029 keys after lowercase ASCII key", func(t *testing.T) {
+		// Unescaped order: "a" (0x61) < "\u2028" (0xE2 0x80 0xA8) < "\u2029" (0xE2 0x80 0xA9).
+		// Go's encoding/json escapes U+2028 and U+2029 as `\u2028` and `\u2029` (starting with 0x5C < 0x61).
+		doc := newIndexedJsonDocumentFromValue(t, ctx, ns, `{"a": 1, "\u2028": 2, "\u2029": 3}`)
+
+		gotA, err := doc.Lookup(ctx, `$.a`)
+		require.NoError(t, err)
+		require.NotNil(t, gotA)
+		cmp, err := types.JSON.Compare(ctx, mustConvertJSON(t, 1), gotA)
+		require.NoError(t, err)
+		require.Equal(t, 0, cmp)
+
+		got2028, err := doc.Lookup(ctx, `$."\u2028"`)
+		require.NoError(t, err)
+		require.NotNil(t, got2028)
+		cmp, err = types.JSON.Compare(ctx, mustConvertJSON(t, 2), got2028)
+		require.NoError(t, err)
+		require.Equal(t, 0, cmp)
+
+		got2029, err := doc.Lookup(ctx, `$."\u2029"`)
+		require.NoError(t, err)
+		require.NotNil(t, got2029)
+		cmp, err = types.JSON.Compare(ctx, mustConvertJSON(t, 3), got2029)
+		require.NoError(t, err)
+		require.Equal(t, 0, cmp)
+	})
+
+	t.Run("multi-chunk document with control char and U+2028 keys", func(t *testing.T) {
+		m := make(map[string]interface{}, 200)
+		// Keys across the full byte range: control chars (< 0x20), ASCII < '\' (0x20-0x5B),
+		// ASCII > '\' (0x5D-0x7E), and U+2028/U+2029 (> 0x7F but escaped with '\').
+		valPad := strings.Repeat("padding_value_", 20)
+		for i := 0; i < 40; i++ {
+			m[fmt.Sprintf("\n_ctrl_%03d", i)] = valPad
+			m[fmt.Sprintf("\t_ctrl_%03d", i)] = valPad
+			m[fmt.Sprintf("A_upper_%03d", i)] = valPad
+			m[fmt.Sprintf("a_lower_%03d", i)] = valPad
+			m[fmt.Sprintf("\u2028_sep_%03d", i)] = valPad
+		}
+		m["\n"] = float64(1)
+		m["A"] = float64(2)
+		m["a"] = float64(3)
+		m["\u2028"] = float64(4)
+
+		doc := newIndexedJsonDocumentFromValue(t, ctx, ns, m)
+		require.Greater(t, doc.m.Root.Count(), 1, "expected multi-chunk document")
+
+		checks := []struct {
+			path string
+			want float64
+		}{
+			{`$."\n"`, 1},
+			{`$.A`, 2},
+			{`$.a`, 3},
+			{`$."\u2028"`, 4},
+		}
+		for _, c := range checks {
+			got, err := doc.Lookup(ctx, c.path)
+			require.NoError(t, err, "lookup %s", c.path)
+			require.NotNil(t, got, "lookup %s returned nil", c.path)
+			cmp, err := types.JSON.Compare(ctx, mustConvertJSON(t, c.want), got)
+			require.NoError(t, err)
+			require.Equal(t, 0, cmp, "lookup %s mismatch", c.path)
+		}
+
+		// Mutate key "A" in the multi-chunk doc and verify equality with in-memory JSONDocument.
+		updated, changed, err := doc.Set(ctx, `$.A`, mustConvertJSON(t, 99))
+		require.NoError(t, err)
+		require.True(t, changed)
+		m["A"] = float64(99)
+		cmp, err := types.JSON.Compare(ctx, types.JSONDocument{Val: m}, updated)
+		require.NoError(t, err)
+		require.Equal(t, 0, cmp)
+	})
+}
+
+func TestIndexedJsonDocument_GoVersionEscapeCompatibility(t *testing.T) {
+	ctx := sql.NewEmptyContext()
+	ns := NewTestNodeStore()
+
+	mustConvertJSON := func(t *testing.T, v interface{}) sql.JSONWrapper {
+		doc, _, err := types.JSON.Convert(ctx, v)
+		require.NoError(t, err)
+		return doc.(sql.JSONWrapper)
+	}
+
+	newIndexedFromRawJSON := func(t *testing.T, raw string) IndexedJsonDocument {
+		root, err := SerializeJsonToAddr(ctx, ns, types.NewLazyJSONDocument([]byte(raw)))
+		require.NoError(t, err)
+		return NewIndexedJsonDocument(root, ns)
+	}
+
+	t.Run("single-chunk pre-Go1.24 u0008/u000c escapes vs Go1.24+ b/f escapes", func(t *testing.T) {
+		oldGoDoc := newIndexedFromRawJSON(t, `{"a\u0008b":1,"c\u000cd":2}`)
+		newGoDoc := newIndexedFromRawJSON(t, `{"a\bb":1,"c\fd":2}`)
+
+		for _, docCase := range []struct {
+			name string
+			doc  IndexedJsonDocument
+		}{
+			{"old Go u0008/u000c bytes", oldGoDoc},
+			{"new Go b/f bytes", newGoDoc},
+		} {
+			t.Run(docCase.name, func(t *testing.T) {
+				for _, path := range []string{`$."a\bb"`, `$."a\u0008b"`} {
+					got, err := docCase.doc.Lookup(ctx, path)
+					require.NoError(t, err, "lookup %s", path)
+					require.NotNil(t, got, "lookup %s returned nil", path)
+					cmp, err := types.JSON.Compare(ctx, mustConvertJSON(t, 1), got)
+					require.NoError(t, err)
+					require.Equal(t, 0, cmp)
+
+					_, changed, err := docCase.doc.Insert(ctx, path, mustConvertJSON(t, 9))
+					require.NoError(t, err, "insert %s", path)
+					require.False(t, changed, "insert %s should be no-op", path)
+
+					replaced, changed, err := docCase.doc.Replace(ctx, path, mustConvertJSON(t, 9))
+					require.NoError(t, err, "replace %s", path)
+					require.True(t, changed, "replace %s should modify", path)
+					cmp, err = types.JSON.Compare(ctx, mustConvertJSON(t, `{"a\bb":9,"c\fd":2}`), replaced)
+					require.NoError(t, err)
+					require.Equal(t, 0, cmp)
+				}
+				for _, path := range []string{`$."c\fd"`, `$."c\u000cd"`, `$."c\u000Cd"`} {
+					got, err := docCase.doc.Lookup(ctx, path)
+					require.NoError(t, err, "lookup %s", path)
+					require.NotNil(t, got, "lookup %s returned nil", path)
+					cmp, err := types.JSON.Compare(ctx, mustConvertJSON(t, 2), got)
+					require.NoError(t, err)
+					require.Equal(t, 0, cmp)
+				}
+			})
+		}
+
+		// Comparing old-Go and new-Go IndexedJsonDocuments with identical logical content must report equal.
+		cmp, err := oldGoDoc.Compare(ctx, newGoDoc)
+		require.NoError(t, err)
+		require.Equal(t, 0, cmp)
+	})
+
+	t.Run("multi-chunk pre-Go1.24 u0008/u000c escapes vs Go1.24+ b/f escapes", func(t *testing.T) {
+		valPad := strings.Repeat("padding_value_", 25)
+		var oldBuf, newBuf strings.Builder
+		oldBuf.WriteByte('{')
+		newBuf.WriteByte('{')
+		for i := 0; i < 60; i++ {
+			if i > 0 {
+				oldBuf.WriteByte(',')
+				newBuf.WriteByte(',')
+			}
+			fmt.Fprintf(&oldBuf, `"k\u0008_%03d":"%s"`, i, valPad)
+			fmt.Fprintf(&newBuf, `"k\b_%03d":"%s"`, i, valPad)
+		}
+		for i := 0; i < 60; i++ {
+			fmt.Fprintf(&oldBuf, `,"k\u000c_%03d":"%s"`, i, valPad)
+			fmt.Fprintf(&newBuf, `,"k\f_%03d":"%s"`, i, valPad)
+		}
+		oldBuf.WriteByte('}')
+		newBuf.WriteByte('}')
+
+		oldGoDoc := newIndexedFromRawJSON(t, oldBuf.String())
+		newGoDoc := newIndexedFromRawJSON(t, newBuf.String())
+		require.Greater(t, oldGoDoc.m.Root.Count(), 1, "expected multi-chunk old-Go doc")
+		require.Greater(t, newGoDoc.m.Root.Count(), 1, "expected multi-chunk new-Go doc")
+
+		for _, idx := range []int{0, 29, 59} {
+			for _, path := range []string{
+				fmt.Sprintf(`$."k\b_%03d"`, idx),
+				fmt.Sprintf(`$."k\u0008_%03d"`, idx),
+				fmt.Sprintf(`$."k\f_%03d"`, idx),
+				fmt.Sprintf(`$."k\u000c_%03d"`, idx),
+			} {
+				gotOld, err := oldGoDoc.Lookup(ctx, path)
+				require.NoError(t, err, "oldGoDoc lookup %s", path)
+				require.NotNil(t, gotOld, "oldGoDoc lookup %s returned nil", path)
+
+				gotNew, err := newGoDoc.Lookup(ctx, path)
+				require.NoError(t, err, "newGoDoc lookup %s", path)
+				require.NotNil(t, gotNew, "newGoDoc lookup %s returned nil", path)
+			}
+		}
+
+		cmp, err := oldGoDoc.Compare(ctx, newGoDoc)
+		require.NoError(t, err)
+		require.Equal(t, 0, cmp)
+	})
+}
