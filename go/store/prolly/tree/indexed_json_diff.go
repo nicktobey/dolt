@@ -295,6 +295,13 @@ func (jd *IndexedJsonDiffer) Next(ctx context.Context) (diff JsonDiff, err error
 					return JsonDiff{}, err
 				}
 				if !slices.Equal(fromValue, toValue) {
+					// String values serialized by different Go versions (e.g. \u0008 vs \b)
+					// may use different escape sequences for the same logical string.
+					if len(fromValue) >= 2 && len(toValue) >= 2 &&
+						fromValue[0] == '"' && toValue[0] == '"' &&
+						compareEscapedObjectKeys(fromValue[1:len(fromValue)-1], toValue[1:len(toValue)-1]) == 0 {
+						continue
+					}
 					// Case 2: The value at this path has been modified
 					return JsonDiff{
 						Key:  key,

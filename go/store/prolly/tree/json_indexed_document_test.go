@@ -1104,4 +1104,12 @@ func TestIndexedJsonDocument_GoVersionEscapeCompatibility(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, 0, cmp)
 	})
+
+	t.Run("string values with u0008/u000c vs b/f escapes do not mask later differences", func(t *testing.T) {
+		oldGoDoc := newIndexedFromRawJSON(t, `{"v":"a\u0008b\u000cc","z":1}`)
+		newGoDoc := newIndexedFromRawJSON(t, `{"v":"a\bb\fc","z":2}`)
+		cmp, err := oldGoDoc.Compare(ctx, newGoDoc)
+		require.NoError(t, err)
+		require.Equal(t, -1, cmp)
+	})
 }

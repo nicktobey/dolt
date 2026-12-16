@@ -20,6 +20,8 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/dolthub/go-mysql-server/sql/types"
 	"github.com/dolthub/jsonpath"
@@ -355,7 +357,35 @@ func unescapeKey(key []byte) []byte {
 // IsJsonKeyPrefix computes whether one key encodes a json location that is a prefix of another.
 // Example: $.a is a prefix of $.a.b, but not $.aa
 func IsJsonKeyPrefix(path, prefix []byte) bool {
-	return bytes.HasPrefix(path, prefix) && (path[len(prefix)] == beginArrayKey || path[len(prefix)] == beginObjectKey)
+	if len(path) > len(prefix) && bytes.HasPrefix(path, prefix) && (path[len(prefix)] == beginArrayKey || path[len(prefix)] == beginObjectKey) {
+		return true
+	}
+	pathLoc := jsonPathFromKey(path)
+	prefixLoc := jsonPathFromKey(prefix)
+	if pathLoc.size() <= prefixLoc.size() {
+		return false
+	}
+	for i := 0; i < prefixLoc.size(); i++ {
+		pe := pathLoc.getPathElement(i)
+		pr := prefixLoc.getPathElement(i)
+		if pe.isArrayIndex != pr.isArrayIndex {
+			return false
+		}
+		if pe.isArrayIndex {
+			if !bytes.Equal(pe.key, pr.key) {
+				return false
+			}
+		} else if compareEscapedObjectKeys(pe.key, pr.key) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// CompareJsonLocationKeys compares two serialized jsonLocationKey values using
+// unescaped UTF-8 object key ordering.
+func CompareJsonLocationKeys(left, right []byte) (int, error) {
+	return compareJsonLocations(jsonPathFromKey(left), jsonPathFromKey(right))
 }
 
 func JsonKeysModifySameArray(leftKey, rightKey []byte) bool {
@@ -542,6 +572,152 @@ func (p *jsonLocation) Clone() jsonLocation {
 	}
 }
 
+func parseHex4(b []byte) (rune, bool) {
+	if len(b) != 4 {
+		return 0, false
+	}
+	var val rune
+	for i := 0; i < 4; i++ {
+		c := b[i]
+		val <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			val |= rune(c - '0')
+		case c >= 'a' && c <= 'f':
+			val |= rune(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			val |= rune(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return val, true
+}
+
+// nextUnescapedJSONByte returns the next unescaped UTF-8 byte from a JSON-escaped
+// key/string slice, decoding \b, \f, \n, \r, \t, \", \\, \/, and \uXXXX (including
+// UTF-16 surrogate pairs) into a small caller-owned 4-byte stack buffer so that
+// comparing two keys allocates nothing on the heap.
+func nextUnescapedJSONByte(src []byte, pos *int, buf *[4]byte, bufPos *int, bufLen *int) (byte, bool) {
+	if *bufPos < *bufLen {
+		b := buf[*bufPos]
+		*bufPos++
+		return b, true
+	}
+	if *pos >= len(src) {
+		return 0, false
+	}
+	if src[*pos] != '\\' {
+		b := src[*pos]
+		*pos++
+		return b, true
+	}
+	*pos++
+	if *pos >= len(src) {
+		return '\\', true
+	}
+	switch src[*pos] {
+	case '"', '\\', '/':
+		b := src[*pos]
+		*pos++
+		return b, true
+	case 'b':
+		*pos++
+		return '\b', true
+	case 'f':
+		*pos++
+		return '\f', true
+	case 'n':
+		*pos++
+		return '\n', true
+	case 'r':
+		*pos++
+		return '\r', true
+	case 't':
+		*pos++
+		return '\t', true
+	case 'u':
+		if *pos+5 <= len(src) {
+			if r1, ok := parseHex4(src[*pos+1 : *pos+5]); ok {
+				*pos += 5
+				r := r1
+				if r1 >= 0xD800 && r1 <= 0xDBFF && *pos+6 <= len(src) && src[*pos] == '\\' && src[*pos+1] == 'u' {
+					if r2, ok2 := parseHex4(src[*pos+2 : *pos+6]); ok2 && r2 >= 0xDC00 && r2 <= 0xDFFF {
+						r = utf16.DecodeRune(r1, r2)
+						*pos += 6
+					}
+				}
+				*bufLen = utf8.EncodeRune(buf[:], r)
+				*bufPos = 1
+				return buf[0], true
+			}
+		}
+		b := src[*pos]
+		*pos++
+		return b, true
+	default:
+		b := src[*pos]
+		*pos++
+		return b, true
+	}
+}
+
+// compareEscapedObjectKeys compares two JSON-escaped object keys by their
+// unescaped UTF-8 byte order. This matches the key order produced by
+// encoding/json when serializing maps (preventing sort-order inversion for
+// control characters and U+2028/U+2029) and treats equivalent escape spellings
+// across Go versions (e.g. \u0008 vs \b, \u000c vs \f) as equal.
+func compareEscapedObjectKeys(left, right []byte) int {
+	li, ri := 0, 0
+	// Fast path: scan directly until either side encounters an escape sequence.
+	for li < len(left) && ri < len(right) {
+		lc, rc := left[li], right[ri]
+		if lc == '\\' || rc == '\\' {
+			break
+		}
+		if lc != rc {
+			if lc < rc {
+				return -1
+			}
+			return 1
+		}
+		li++
+		ri++
+	}
+	if li == len(left) && ri == len(right) {
+		return 0
+	}
+	if li == len(left) {
+		return -1
+	}
+	if ri == len(right) {
+		return 1
+	}
+
+	var lBuf, rBuf [4]byte
+	lBufPos, lBufLen := 0, 0
+	rBufPos, rBufLen := 0, 0
+	for {
+		lb, lOk := nextUnescapedJSONByte(left, &li, &lBuf, &lBufPos, &lBufLen)
+		rb, rOk := nextUnescapedJSONByte(right, &ri, &rBuf, &rBufPos, &rBufLen)
+		if !lOk && !rOk {
+			return 0
+		}
+		if !lOk {
+			return -1
+		}
+		if !rOk {
+			return 1
+		}
+		if lb != rb {
+			if lb < rb {
+				return -1
+			}
+			return 1
+		}
+	}
+}
+
 // compareJsonLocations creates an ordering on locations by determining which one would come first in a normalized JSON
 // document where all keys are sorted lexographically.
 func compareJsonLocations(left, right jsonLocation) (int, error) {
@@ -549,7 +725,12 @@ func compareJsonLocations(left, right jsonLocation) (int, error) {
 	for i := 0; i < minLength; i++ {
 		leftPathElement := left.getPathElement(i)
 		rightPathElement := right.getPathElement(i)
-		c := bytes.Compare(leftPathElement.key, rightPathElement.key)
+		var c int
+		if !leftPathElement.isArrayIndex && !rightPathElement.isArrayIndex {
+			c = compareEscapedObjectKeys(leftPathElement.key, rightPathElement.key)
+		} else {
+			c = bytes.Compare(leftPathElement.key, rightPathElement.key)
+		}
 		if c < 0 {
 			return -1, nil
 		}
