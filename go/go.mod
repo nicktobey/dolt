@@ -205,3 +205,8 @@ require (
 )
 
 go 1.27.3
+
+replace (
+	github.com/dolthub/go-mysql-server => github.com/nicktobey/go-mysql-server v0.0.0-20261222000318-39e350efa586
+	github.com/dolthub/jsonpath => github.com/nicktobey/jsonpath v0.0.0-20261222000148-48d3b1c8ce08
+)
